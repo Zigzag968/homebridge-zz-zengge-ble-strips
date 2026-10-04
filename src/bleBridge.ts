@@ -18,6 +18,7 @@ export const BLE_MONITOR_INTERVAL = 5000;
 export const BLE_DISCOVERY_DEBOUNCE = 10000;
 export const BLE_MAX_CONNECTION_ATTEMPTS = 5;
 export const BLE_COOL_DOWN_PERIOD = 5 * 60 * 1000; // 5 minutes
+export const BLE_MAX_COOL_DOWN_PERIOD = 60 * 60 * 1000; // plafond du backoff : 1 heure
 export const BLE_COMMAND_TIMEOUT = 10000; // 10 seconds
 
 // Proactive connection constants
@@ -40,6 +41,8 @@ export interface DeviceState {
   commandQueue: Buffer[];
   lastActivity: number;
   retryCount: number;
+  /** Nombre de cool-downs déjà subis d'affilée : sert à allonger le suivant (backoff exponentiel). */
+  cooldownCycles: number;
 }
 
 export interface CommandResult {
@@ -79,6 +82,7 @@ export class BleBridge {
         commandQueue: [],
         lastActivity: 0,
         retryCount: 0,
+        cooldownCycles: 0,
       });
     }
   }
@@ -142,12 +146,18 @@ export class BleBridge {
           // Vérifier la période de cool-down
           if (state.retryCount >= BLE_MAX_RECONNECT_ATTEMPTS) {
             const timeSinceLastAttempt = Date.now() - state.lastAttempt;
-            if (timeSinceLastAttempt < BLE_COOL_DOWN_PERIOD) {
+            // Un ruban éteint reste introuvable des heures : on espace les cycles (5, 10, 20… min, plafonné)
+            const cooldown = Math.min(
+              BLE_COOL_DOWN_PERIOD * Math.pow(2, state.cooldownCycles),
+              BLE_MAX_COOL_DOWN_PERIOD,
+            );
+            if (timeSinceLastAttempt < cooldown) {
               continue; // Still in cool-down
             } else {
               this.log.info(`[BLE Bridge][${addr}] Cool-down period over, resetting retry count`);
               state.retryCount = 0;
               state.attempts = 0;
+              state.cooldownCycles++;
             }
           }
 
@@ -509,6 +519,7 @@ private async waitForConnectionConfirmation(addr: string): Promise<void> {
       state.lastActivity = Date.now();
       state.attempts = 0;
       state.retryCount = 0;
+      state.cooldownCycles = 0;
       this.log.info(`[BLE Bridge][${deviceAddr}] Connection confirmed by Python backend (${event || 'unknown'})`);
     } else if (status === 'disconnected') {
       state.connectionState = 'disconnected';

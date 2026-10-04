@@ -289,12 +289,29 @@ async def send_command(mac: str, command: str):
         queue_msg = {"device": mac, "status": "queued", "command": command}
         print(json.dumps(queue_msg), flush=True)
 
-async def scan_for_device(target_mac: str, timeout: float = 10.0) -> bool:
-    """Scan pour un device spécifique avec timeout"""
+async def close_client(mac: str, client: BleakClient, timeout: float = 3.0):
+    """Ferme un BleakClient qui n'a pas abouti.
+
+    Sous BlueZ, chaque BleakClient ouvre son propre bus dbus à connect(). Un client dont
+    connect() échoue ou expire (wait_for) garde ce bus ouvert tant qu'on ne l'a pas
+    déconnecté : sans cela, un ruban éteint retenté en boucle épuise les 256 connexions
+    dbus de root et ralentit toute la machine.
+    """
+    try:
+        await asyncio.wait_for(client.disconnect(), timeout=timeout)
+    except Exception as e:
+        print(f"Cleanup of failed client {mac}: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+
+async def scan_for_device(target_mac: str, timeout: float = 5.0) -> bool:
+    """Scan pour un device spécifique avec timeout.
+
+    find_device_by_address gère son propre timeout et libère le scanner (et son bus dbus)
+    via un context manager ; un wait_for externe qui annule discover() pouvait le laisser ouvert.
+    """
     print(f"Scanning for specific device {target_mac}...", file=sys.stderr, flush=True)
     try:
-        devices = await asyncio.wait_for(BleakScanner.discover(timeout=5.0), timeout=timeout)
-        found = any(d.address.upper() == target_mac for d in devices)
+        device = await BleakScanner.find_device_by_address(target_mac, timeout=timeout)
+        found = device is not None
         print(f"Device {target_mac} {'found' if found else 'not found'} in scan", file=sys.stderr, flush=True)
         return found
     except Exception as e:
@@ -358,23 +375,22 @@ async def connect_on_demand(mac: str):
     # Tentative de connexion directe d'abord
     print(f"Attempting direct connection to {mac}...", file=sys.stderr, flush=True)
     
+    client = BleakClient(mac)
     try:
-        client = BleakClient(mac)
         await asyncio.wait_for(client.connect(), timeout=10.0)
-        # Si ça marche, continuer avec la logique normale
-        await handle_successful_connection(mac, client)
-        
     except Exception as e:
         print(f"Direct connection failed for {mac}: {e}", file=sys.stderr, flush=True)
-        
+        await close_client(mac, client)
+
         # Si échec, faire un scan puis réessayer
         if await scan_for_device(mac):
+            client = BleakClient(mac)
             try:
-                client = BleakClient(mac)
                 await asyncio.wait_for(client.connect(), timeout=10.0)
                 await handle_successful_connection(mac, client)
             except Exception as e2:
                 print(f"Connection failed even after scan for {mac}: {e2}", file=sys.stderr, flush=True)
+                await close_client(mac, client)
                 # Send connection error
                 error_msg = {"device": mac, "status": "error", "event": "connection_failed", "error": str(e2)}
                 print(json.dumps(error_msg), flush=True)
@@ -383,6 +399,9 @@ async def connect_on_demand(mac: str):
             # Send connection error
             error_msg = {"device": mac, "status": "error", "event": "device_not_found", "error": "Device not discoverable"}
             print(json.dumps(error_msg), flush=True)
+    else:
+        # Connexion directe réussie : logique normale (gère ses propres erreurs)
+        await handle_successful_connection(mac, client)
 
 async def stdin_listener():
     # Read JSON commands from stdin
