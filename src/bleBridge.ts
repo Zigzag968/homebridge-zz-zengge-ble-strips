@@ -601,6 +601,14 @@ private async waitForConnectionConfirmation(addr: string): Promise<void> {
     } else {
       // Avec la connexion proactive, on évite la connexion à la demande
       if (BLE_PROACTIVE_CONNECTION) {
+        // Someone is waiting for this strip: don't sit out the cool-down (up to 1 h).
+        // The next monitoring tick reconnects and flushes the queued command.
+        if (state.retryCount >= BLE_MAX_RECONNECT_ATTEMPTS) {
+          this.log.info(`[BLE Bridge][${addr}] Command received during cool-down, retrying now`);
+          state.retryCount = 0;
+          state.attempts = 0;
+          state.cooldownCycles = 0;
+        }
         this.log.info(`[BLE Bridge][${addr}] Command queued, device will reconnect automatically via monitoring`);
         // La reconnexion se fera automatiquement via monitorConnections()
       } else {
